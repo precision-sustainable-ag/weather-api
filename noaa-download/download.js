@@ -1,59 +1,43 @@
-const axios = require('axios');
-const cheerio = require('cheerio');
-const fs = require('fs');
-const path = require('path');
+const fs = require('node:fs');
+const path = require('node:path');
+const { pipeline } = require('node:stream/promises');
 
 const baseURL = 'https://www.ncei.noaa.gov/data/normals-annualseasonal/2006-2020/access/';
+const dir = './NOAA_files';
 
-async function downloadFile(url, filePath) {
-  const response = await axios({
-    url,
-    method: 'GET',
-    responseType: 'stream',
-  });
-  return new Promise((resolve, reject) => {
-    const writer = fs.createWriteStream(filePath);
-    response.data.pipe(writer);
-    writer.on('finish', resolve);
-    writer.on('error', reject);
-  });
+async function get(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  return response;
 }
 
 async function main() {
-  try {
-    const { data } = await axios.get(baseURL);
-    const $ = cheerio.load(data);
+  const html = await (await get(baseURL)).text();
+  // NOAA directory listing uses plain station filenames in anchor tags.
+  const anchors = /<a\b[^>]*?\shref\s*=\s*["'](?:\.\/)?([a-z0-9_-]+\.csv)["']/gi;
+  const files = new Set(Array.from(html.matchAll(anchors), match => match[1]));
+  if (!files.size) throw new Error('No CSV links found. Check the NOAA listing.');
+  fs.mkdirSync(dir, { recursive: true });
 
-    const dir = './NOAA_files';
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir);
+  for (const file of files) {
+    const target = path.join(dir, file);
+    if (fs.existsSync(target)) continue;
+    const temp = target + '.' + process.pid + '.part';
+    try {
+      console.log('Downloading ' + file);
+      const response = await get(baseURL + file);
+      await pipeline(response.body, fs.createWriteStream(temp));
+      fs.renameSync(temp, target);
+    } catch (error) {
+      process.exitCode = 1;
+      console.error(file, error.message);
+      fs.rmSync(temp, { force: true });
     }
-
-    const links = $('a[href$=".csv"]');
-    for (let i = 0; i < links.length; i++) {
-      const fileURL = $(links[i]).attr('href');
-      const fullURL = baseURL + fileURL;
-      const filePath = path.join(dir, fileURL);
-
-      if (fs.existsSync(filePath)) {
-        // console.log(`Skipping ${filePath} - already exists`);
-        // eslint-disable-next-line no-continue
-        continue;
-      }
-
-      console.log(`Downloading ${fullURL} to ${filePath}`);
-      try {
-        // eslint-disable-next-line no-await-in-loop
-        await downloadFile(fullURL, filePath);
-      } catch (error) {
-        console.error(`Error downloading ${fullURL}:`, error.message);
-      }
-    }
-
-    console.log('Download completed.');
-  } catch (error) {
-    console.error('Error fetching page:', error.message);
   }
+  console.log(process.exitCode ? 'Some downloads failed.' : 'Download completed.');
 }
 
-main();
+main().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
